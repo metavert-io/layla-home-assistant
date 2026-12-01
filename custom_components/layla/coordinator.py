@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import timedelta, tzinfo
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import LaylaApi, LaylaApiError
 from .auth import LaylaAuthError, LaylaConnectError
 from .const import DOMAIN
-from .model import Device, parse_devices, temperature_unit
+from .model import Device, parse_devices, temperature_unit, zone_names
 from .settings import Options
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +44,20 @@ def _shape(body) -> list[dict]:
     ]
 
 
+async def _zones(body: Any) -> dict[str, tzinfo]:
+    """The time zones the answer names, looked up off the event loop (the first lookup of a zone reads it from
+    disk). One that isn't a zone is left out: parse_devices takes it as UTC."""
+    zones: dict[str, tzinfo] = {}
+    for name in zone_names(body):
+        try:
+            zone = await dt_util.async_get_time_zone(name)
+        except ValueError:  # not even a zone's name (an absolute path, say)
+            zone = None
+        if zone is not None:
+            zones[name] = zone
+    return zones
+
+
 type LaylaConfigEntry = ConfigEntry[LaylaCoordinator]
 
 
@@ -60,7 +76,8 @@ class LaylaCoordinator(DataUpdateCoordinator[LaylaData]):
             unit = temperature_unit(await self.api.user())
             properties = await self.api.properties()
             body, failed = await self.api.devices(p for p in properties if self.options.wants_property(str(p["id"])))
-            devices = parse_devices(body, recent=timedelta(minutes=self.options.online_minutes))
+            zones = await _zones(body)
+            devices = parse_devices(body, recent=timedelta(minutes=self.options.online_minutes), zones=zones)
         except LaylaAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except (LaylaApiError, LaylaConnectError) as err:
