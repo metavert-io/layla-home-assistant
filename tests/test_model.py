@@ -6,6 +6,7 @@ import json
 import pathlib
 import sys
 import unittest
+from zoneinfo import ZoneInfo
 
 # model.py on its own, without importing the integration (and so Home Assistant)
 _spec = importlib.util.spec_from_file_location("layla_model", pathlib.Path(__file__).parents[1] / "custom_components/layla/model.py")
@@ -111,7 +112,7 @@ class Online(unittest.TestCase):
         self.assertTrue(d.updated_at.startswith("2026-01-02T03:05"))
         # a zoneless time is the property's wall clock: 12:05 in Tokyo is 03:05 UTC
         local = [{"id": "a", "_timezone": "Asia/Tokyo", "latest_values": [{"name": "noise", "value": 40, "timestamp": "2026-01-02T12:05:00"}]}]
-        self.assertTrue(model.parse_devices(local, self.NOW)["a"].online)
+        self.assertTrue(model.parse_devices(local, self.NOW, zones={"Asia/Tokyo": ZoneInfo("Asia/Tokyo")})["a"].online)
         stale = [{"id": "a", "last_updated_at": "2026-01-02T02:00:00+00:00"}]
         self.assertFalse(model.parse_devices(stale, self.NOW)["a"].online)
         self.assertFalse(model.parse_devices([{"id": "a"}], self.NOW)["a"].online)
@@ -125,7 +126,8 @@ class Online(unittest.TestCase):
         # Lisbon, 25 Oct 2026: 01:00-02:00 happens twice (first at UTC+1, then at UTC+0)
         def online(report, now, minutes=10):
             body = [{"id": "a", "_timezone": "Europe/Lisbon", "latest_values": [{"name": "noise", "value": 40, "timestamp": report}]}]
-            return model.parse_devices(body, now, recent=model.timedelta(minutes=minutes))["a"].online
+            lisbon = {"Europe/Lisbon": ZoneInfo("Europe/Lisbon")}
+            return model.parse_devices(body, now, recent=model.timedelta(minutes=minutes), zones=lisbon)["a"].online
 
         second = model.datetime(2026, 10, 25, 1, 35, tzinfo=model.UTC)  # 01:35 the second time
         self.assertTrue(online("2026-10-25T01:32:00", second))  # three minutes ago, not 63
@@ -134,8 +136,29 @@ class Online(unittest.TestCase):
         self.assertFalse(online("2026-10-25T00:20:00", second))  # outside the repeated hour: as before
 
     def test_unknown_zone_is_utc(self):
+        # a zone the caller couldn't look up isn't in zones: the time is read as UTC
         body = [{"id": "a", "_timezone": "Not/AZone", "latest_values": [{"name": "noise", "value": 40, "timestamp": "2026-01-02T03:05:00"}]}]
         self.assertTrue(model.parse_devices(body, self.NOW)["a"].online)
+        self.assertTrue(model.parse_devices(body, self.NOW, zones={"Asia/Tokyo": ZoneInfo("Asia/Tokyo")})["a"].online)
+        body[0]["_timezone"] = ["not", "a", "name"]
+        self.assertTrue(model.parse_devices(body, self.NOW, zones={})["a"].online)
+
+    def test_zone_names(self):
+        body = [
+            {"id": "a", "_timezone": "Asia/Tokyo"},
+            {"id": "b", "_timezone": "Asia/Tokyo"},
+            {"id": "c", "_timezone": "Europe/Lisbon"},
+            {"id": "d", "_timezone": ""},
+            {"id": "e", "_timezone": None},
+            {"id": "f"},
+            "not a device",
+        ]
+        self.assertEqual(model.zone_names(body), {"Asia/Tokyo", "Europe/Lisbon"})
+        self.assertEqual(model.zone_names({"message": "no"}), set())
+
+    def test_parsing_never_loads_a_zone(self):
+        # loading a zone can read the disk, which would block Home Assistant's event loop: the caller does it
+        self.assertNotIn("zoneinfo", pathlib.Path(model.__file__).read_text())
 
 
 class Choices(unittest.TestCase):

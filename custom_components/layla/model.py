@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Without a connection status, a device that reported this recently counts as online (the default; it's an option).
 RECENT = timedelta(minutes=60)
@@ -103,11 +102,13 @@ def _num(v: Any) -> float | None:
         return None
 
 
-def _zone(name: Any) -> tzinfo:
-    try:
-        return ZoneInfo(name) if isinstance(name, str) and name else UTC
-    except (ZoneInfoNotFoundError, ValueError):
-        return UTC
+def zone_names(body: Any) -> set[str]:
+    """The time zones named in a devices answer (each device's property's, added by api.py). The caller looks them
+    up and passes them to parse_devices: in Home Assistant that's off the event loop, since the first lookup of a
+    zone reads it from disk."""
+    if not isinstance(body, list):
+        return set()
+    return {z for d in body if isinstance(d, dict) and isinstance(z := d.get("_timezone"), str) and z}
 
 
 # A device's clock may run a little ahead of ours
@@ -132,11 +133,16 @@ def _when(s: Any, zone: tzinfo = UTC, now: datetime | None = None) -> datetime |
     return max(first, second)
 
 
-def parse_devices(body: Any, now: datetime | None = None, recent: timedelta = RECENT) -> dict[str, Device]:
+def parse_devices(
+    body: Any, now: datetime | None = None, recent: timedelta = RECENT, zones: Mapping[str, tzinfo] | None = None
+) -> dict[str, Device]:
     """Devices as GET /v1/devices?property_id=… lists them, with the optional sections Layla's web app asks for
     (and the property's time zone and name, added by api.py) → the devices by id. Entries without an id are
-    skipped. Without a connection status, a device is online when it reported within `recent`."""
+    skipped. Without a connection status, a device is online when it reported within `recent`, read on its
+    property's clock: `zones` holds the zones named in the answer (see zone_names), already looked up; a zone
+    that isn't there is taken as UTC."""
     now = now or datetime.now(UTC)
+    zones = zones or {}
     out: dict[str, Device] = {}
     if not isinstance(body, list):
         return out
@@ -189,7 +195,8 @@ def parse_devices(body: Any, now: datetime | None = None, recent: timedelta = RE
                 dev.configured_alarms.add(alarm_name(a["name"]))
         if "connection_status" not in d:
             # no status in the answer: online if it reported recently
-            zone = _zone(d.get("_timezone"))
+            tz_name = d.get("_timezone")
+            zone = zones.get(tz_name, UTC) if isinstance(tz_name, str) else UTC
             times = [t for t in (_when(x, zone, now) for x in [dev.updated_at, *dev.reading_at.values()]) if t]
             dev.online = bool(times) and now - max(times) <= recent
             if not dev.updated_at and times:

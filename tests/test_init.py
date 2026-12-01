@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.layla import async_remove_config_entry_device
@@ -110,6 +111,26 @@ async def test_online(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) 
     # three hours since the bedroom's last report: offline, and its readings unavailable
     assert hass.states.get("binary_sensor.bedroom_online").state == STATE_OFF
     assert hass.states.get("sensor.bedroom_noise").state == STATE_UNAVAILABLE
+
+
+async def test_time_zones_are_looked_up_off_the_event_loop(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
+    # the first lookup of a zone reads it from disk: it goes through Home Assistant's async helper, once per zone
+    mock_layla(aioclient_mock)
+    with patch.object(dt_util, "async_get_time_zone", wraps=dt_util.async_get_time_zone) as lookup:
+        await set_up(hass, config_entry())
+    looked_up = [c.args[0] for c in lookup.call_args_list]
+    assert looked_up.count("Europe/Lisbon") == 1 and looked_up.count("America/Denver") == 1
+    assert hass.states.get("binary_sensor.living_room_online").state == STATE_ON
+
+
+@pytest.mark.parametrize("zone", ["Not/AZone", "/etc/localtime", ""])
+async def test_time_zone_that_isnt_one(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, zone: str) -> None:
+    # a property whose zone can't be looked up: its devices' times are read as UTC, and the update still works
+    props = [{"id": "prop-a", "name": "Seaside Cottage", "timezone": zone}]
+    mock_layla(aioclient_mock, props=props, by_property={"prop-a": devices_a()})
+    entry = await set_up(hass, config_entry())
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.states.get("sensor.living_room_noise").state == "48.5"
 
 
 async def test_online_window_option(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
